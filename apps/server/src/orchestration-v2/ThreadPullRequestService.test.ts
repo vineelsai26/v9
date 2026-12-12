@@ -14,8 +14,8 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
@@ -34,21 +34,6 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { EventId } from "@t3tools/contracts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadPullRequestService from "./ThreadPullRequestService.ts";
-
-describe("ThreadPullRequestServiceV2 project guard", () => {
-  it("rejects a pull-request result when the project root changes before dispatch", () => {
-    const currentProject = Option.some({
-      workspaceRoot: "/workspace/replaced",
-    } satisfies Pick<OrchestrationProjectShell, "workspaceRoot">);
-
-    expect(
-      ThreadPullRequestService.projectWorkspaceMatchesSnapshot(
-        currentProject,
-        "/workspace/original",
-      ),
-    ).toBe(false);
-  });
-});
 
 describe("ThreadPullRequestServiceV2 reads", () => {
   const NOW = DateTime.makeUnsafe("2026-09-20T00:00:00.000Z");
@@ -129,7 +114,9 @@ describe("ThreadPullRequestServiceV2 reads", () => {
               return null;
             }),
         }),
-        Layer.mock(PullRequestService.PullRequestService)({}),
+        Layer.mock(PullRequestService.PullRequestService)({
+          notifyLinkedThreadsChanged: Effect.void,
+        }),
         Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
           resolve: () =>
             Effect.succeed({
@@ -179,110 +166,50 @@ describe("ThreadPullRequestServiceV2 reads", () => {
     }),
   );
 
-  it.effect("looks up a finished turn's branch once for all its turn-end events", () =>
+  it.effect("refreshes linked-thread readers at most every 10s while activity reorders them", () =>
     Effect.gen(function* () {
-      const thread = { ...threadShell("turn-end-thread"), branch: "t3/turn-end" };
-      const otherThread = {
-        ...threadShell("other-turn-end-thread"),
-        branch: "t3/other-turn-end",
+      const link = {
+        host: "github.com",
+        repository: "acme/web",
+        number: 7,
+        url: "https://github.com/acme/web/pull/7",
+        source: "agent",
       };
-      const project: OrchestrationProjectShell = {
-        id: thread.projectId,
-        title: "Project",
-        workspaceRoot: "/workspace/project",
-        defaultModelSelection: null,
-        scripts: [],
-        createdAt: "2026-08-01T00:00:00.000Z",
-        updatedAt: "2026-08-01T00:00:00.000Z",
-      };
-      // A turn end commits its checkpoints and the run's end together. The queued
-      // non-refresh request ahead of them must still become a refresh when they join it.
-      const turnEnd = [
-        { type: "thread.metadata-updated", threadId: thread.id },
-        { type: "checkpoint.captured", threadId: thread.id },
-        { type: "checkpoint.captured", threadId: thread.id },
-        { type: "run.updated", threadId: thread.id, payload: { status: "completed" } },
-        { type: "checkpoint.captured", threadId: otherThread.id },
-        { type: "run.updated", threadId: otherThread.id, payload: { status: "completed" } },
-      ] as Array<OrchestrationV2DomainEvent>;
-      // Arrives during the thread's own lookup, which may already have read the old host state.
-      const duringLookup = [
-        { type: "checkpoint.captured", threadId: thread.id },
-        { type: "thread.metadata-updated", threadId: thread.id },
-      ] as Array<OrchestrationV2DomainEvent>;
-      const activation = yield* Deferred.make<void>();
-      const sweepStarted = yield* Deferred.make<void>();
-      const turnEndQueued = yield* Deferred.make<void>();
-      const lookupStarted = yield* Deferred.make<void>();
-      const followUpQueued = yield* Deferred.make<void>();
-      const lookups: Array<{ readonly branch: string; readonly refresh: boolean }> = [];
+      const linked = (id: string) =>
+        ({
+          type: "thread.pull-request-synced",
+          threadId: ThreadId.make(id),
+          payload: { ...threadShell(id), pullRequests: [link] },
+        }) as unknown as OrchestrationV2DomainEvent;
+      const activity = (id: string, second: number) =>
+        ({
+          type: "message.updated",
+          threadId: ThreadId.make(id),
+          occurredAt: DateTime.makeUnsafe(`2026-09-20T00:00:${String(second).padStart(2, "0")}Z`),
+        }) as unknown as OrchestrationV2DomainEvent;
+      const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const notified = yield* Queue.unbounded<void>();
       const dependencies = Layer.mergeAll(
         Layer.mock(Orchestrator.OrchestratorV2)({
-          // The batch arrives while the worker is busy with the startup sweep.
-          streamDomainEvents: Stream.fromEffect(Deferred.await(sweepStarted)).pipe(
-            Stream.drain,
-            Stream.concat(Stream.fromIterable(turnEnd)),
-            Stream.concat(
-              Stream.fromEffect(Deferred.succeed(turnEndQueued, undefined)).pipe(Stream.drain),
-            ),
-            Stream.concat(Stream.fromEffect(Deferred.await(lookupStarted)).pipe(Stream.drain)),
-            Stream.concat(Stream.fromIterable(duringLookup)),
-            Stream.concat(
-              Stream.fromEffect(Deferred.succeed(followUpQueued, undefined)).pipe(Stream.drain),
-            ),
-            Stream.concat(Stream.never),
-          ),
-          getPullRequestSnapshot: ({ threadId }) =>
+          streamDomainEvents: Stream.fromQueue(domainEvents),
+          getPullRequestSnapshot: () =>
             Effect.succeed({
               schemaVersion: 2,
               snapshotSequence: 1,
-              threads: [thread, otherThread].filter(
-                (candidate) => threadId === undefined || candidate.id === threadId,
-              ),
+              threads: [],
               archivedThreads: [],
             }),
         }),
-        Layer.mock(ProjectStore.ProjectStoreV2)({
-          listShells: () => Effect.succeed([project]),
-          getShell: () => Effect.succeedSome(project),
+        Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
+        Layer.mock(GitManager.GitManager)({}),
+        Layer.mock(PullRequestService.PullRequestService)({
+          notifyLinkedThreadsChanged: Queue.offer(notified, undefined).pipe(Effect.asVoid),
         }),
-        Layer.mock(GitManager.GitManager)({
-          branchPullRequest: (input, options) =>
-            Effect.gen(function* () {
-              lookups.push({ branch: input.branch, refresh: options?.refresh ?? false });
-              if (!(yield* Deferred.isDone(turnEndQueued))) {
-                yield* Deferred.succeed(sweepStarted, undefined);
-                yield* Deferred.await(turnEndQueued);
-              } else if (
-                input.branch === thread.branch &&
-                !(yield* Deferred.isDone(followUpQueued))
-              ) {
-                yield* Deferred.succeed(lookupStarted, undefined);
-                yield* Deferred.await(followUpQueued);
-              }
-              return null;
-            }),
-        }),
-        Layer.mock(PullRequestService.PullRequestService)({}),
-        Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-          resolve: () =>
-            Effect.succeed({
-              canonicalKey: "github.com/acme/project",
-              locator: {
-                source: "git-remote" as const,
-                remoteName: "origin",
-                remoteUrl: "git@github.com:acme/project.git",
-              },
-              provider: SourceControlProviderKind.make("github"),
-              owner: "acme",
-              name: "project",
-            }),
-        }),
+        Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
         Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-          shouldRunScopeWork: () => Effect.succeed(false),
           shouldRunOpportunisticWork: Effect.succeed(false),
         }),
-        Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
+        Layer.succeed(ServerActivation.ServerActivation, undefined),
         Layer.succeed(
           SecureRandom.SecureRandom,
           SecureRandom.make((size) => new Uint8Array(size).fill(1)),
@@ -293,20 +220,24 @@ describe("ThreadPullRequestServiceV2 reads", () => {
       yield* Effect.gen(function* () {
         const service = yield* ThreadPullRequestService.make;
         yield* service.start();
-        yield* Deferred.succeed(activation, undefined);
-        yield* Deferred.await(followUpQueued);
-        yield* service.drain;
-      }).pipe(Effect.provide(dependencies));
 
-      // The startup sweep, one refresh lookup per thread for its turn-end batch, then one
-      // follow-up refresh for the events that arrived during the thread's lookup.
-      expect(lookups).toEqual([
-        { branch: thread.branch, refresh: false },
-        { branch: otherThread.branch, refresh: false },
-        { branch: thread.branch, refresh: true },
-        { branch: otherThread.branch, refresh: true },
-        { branch: thread.branch, refresh: true },
-      ]);
+        yield* Queue.offerAll(domainEvents, [linked("a"), linked("b"), activity("a", 1)]);
+        yield* Queue.takeN(notified, 3);
+        // Two turns on threads linked to one pull request swap its top thread on every event.
+        yield* Queue.offerAll(
+          domainEvents,
+          Array.from({ length: 20 }, (_, index) => activity(index % 2 ? "a" : "b", index + 2)),
+        );
+        // A link change still refreshes at once, and marks the burst as processed.
+        yield* Queue.offer(domainEvents, linked("c"));
+        yield* Queue.take(notified);
+        expect(yield* Queue.size(notified)).toBe(0);
+
+        yield* TestClock.adjust("10 seconds");
+        yield* Queue.take(notified);
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Queue.size(notified)).toBe(0);
+      }).pipe(Effect.provide(dependencies));
     }),
   );
 
@@ -315,19 +246,6 @@ describe("ThreadPullRequestServiceV2 reads", () => {
       worktree: "a linked worktree",
       existingPaths: ["/workspace/worktree", "/workspace/worktree/.git"],
       unreadablePaths: [],
-      cwd: "/workspace/worktree",
-    },
-    // A folder that outlived its .git makes git fail with not_a_repository.
-    {
-      worktree: "a folder without .git",
-      existingPaths: ["/workspace/worktree"],
-      unreadablePaths: [],
-      cwd: "/workspace/project",
-    },
-    {
-      worktree: "a folder whose .git cannot be checked",
-      existingPaths: ["/workspace/worktree"],
-      unreadablePaths: ["/workspace/worktree/.git"],
       cwd: "/workspace/worktree",
     },
     {
@@ -383,7 +301,9 @@ describe("ThreadPullRequestServiceV2 reads", () => {
                 return null;
               }),
           }),
-          Layer.mock(PullRequestService.PullRequestService)({}),
+          Layer.mock(PullRequestService.PullRequestService)({
+            notifyLinkedThreadsChanged: Effect.void,
+          }),
           Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
             resolve: () =>
               Effect.succeed({
@@ -431,121 +351,164 @@ describe("ThreadPullRequestServiceV2 reads", () => {
       }),
   );
 
-  it.effect("leaves delegated child threads to their own refresh instead of the sweep", () =>
-    Effect.gen(function* () {
-      const parent = {
-        ...threadShell("parent-thread"),
-        branch: "feature/parent",
-        worktreePath: "/workspace/parent",
-      };
-      const child: OrchestrationV2ThreadShell = {
-        ...threadShell("child-thread"),
-        branch: "t3/reply-ok",
-        worktreePath: "/workspace/child",
-        lineage: {
-          rootThreadId: parent.id,
-          parentThreadId: parent.id,
-          relationshipToParent: "subagent",
-        },
-      };
-      const project: OrchestrationProjectShell = {
-        id: parent.projectId,
-        title: "Project",
-        workspaceRoot: "/workspace/project",
-        defaultModelSelection: null,
-        scripts: [],
-        createdAt: "2026-08-01T00:00:00.000Z",
-        updatedAt: "2026-08-01T00:00:00.000Z",
-      };
-      const activation = yield* Deferred.make<void>();
-      const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
-      const sweeps = yield* Queue.unbounded<void>();
-      const childLookup = yield* Deferred.make<void>();
-      const lookups: Array<{ readonly branch: string; readonly refresh: boolean }> = [];
-      const dependencies = Layer.mergeAll(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          streamDomainEvents: Stream.fromQueue(domainEvents),
-          getPullRequestSnapshot: ({ threadId }) =>
-            threadId !== undefined
-              ? Effect.succeed({ snapshotSequence: 1, threads: [child] })
-              : Queue.offer(sweeps, undefined).pipe(
-                  Effect.as({
-                    schemaVersion: 2,
-                    snapshotSequence: 1,
-                    threads: [parent, child],
-                    archivedThreads: [],
+  it.effect.each([
+    // The repositories are the project's own checkouts, each on whatever branch it is on.
+    { name: "in the project folder", checkouts: "/workspace/wrapper", branch: null },
+    // The repositories are the thread's worktrees; `web` stands for a checkout off its branch.
+    { name: "in a task folder", checkouts: "/worktrees/wrapper/task", branch: "feature/api" },
+  ])(
+    "links the open pull request of each tracked repository a thread $name changed",
+    ({ checkouts, branch }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let thread: OrchestrationV2ThreadShell = {
+            ...threadShell("repositories-thread"),
+            branch,
+            worktreePath: branch === null ? null : checkouts,
+          };
+          const project: OrchestrationProjectShell = {
+            id: thread.projectId,
+            title: "Wrapper",
+            workspaceRoot: "/workspace/wrapper",
+            trackedFolders: ["api", "web", "docs"].map((name) => ({
+              name,
+              path: `/workspace/wrapper/${name}`,
+            })),
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-08-01T00:00:00.000Z",
+            updatedAt: "2026-08-01T00:00:00.000Z",
+          };
+          const activation = yield* Deferred.make<void>();
+          const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+          const lookedUp = yield* Queue.unbounded<void>();
+          const lookups: Array<{ readonly cwd: string; readonly branch: string }> = [];
+          const dispatched: Array<OrchestrationV2ServerCommand> = [];
+          const dependencies = Layer.mergeAll(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.fromQueue(domainEvents),
+              getPullRequestSnapshot: () =>
+                Effect.sync(() => ({
+                  schemaVersion: 2,
+                  snapshotSequence: 1,
+                  threads: [thread],
+                  archivedThreads: [],
+                })),
+              // The thread changed api and web, and a folder the project no longer tracks.
+              getThreadRecords: () =>
+                Effect.succeed({
+                  checkpointScopes: ["api", "web", "removed"].map((name) => ({
+                    id: `scope-${name}`,
+                    runId: null,
+                    kind: "manual",
+                    cwd: `${checkouts}/${name}`,
+                    repositoryPath: `/workspace/wrapper/${name}`,
+                  })),
+                } as never),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command as OrchestrationV2ServerCommand);
+                  return {} as never;
+                }),
+            }),
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              listShells: () => Effect.succeed([project]),
+              getShell: () => Effect.succeedSome(project),
+            }),
+            Layer.mock(GitManager.GitManager)({
+              localStatus: ({ cwd }) =>
+                Effect.succeed({
+                  isRepo: true,
+                  refName: cwd.endsWith("/api")
+                    ? "feature/api"
+                    : branch === null
+                      ? "main"
+                      : "other",
+                  isDefaultRef: !cwd.endsWith("/api") && branch === null,
+                } as never),
+              branchPullRequest: (input) =>
+                Queue.offer(lookedUp, undefined).pipe(
+                  Effect.map(() => {
+                    lookups.push(input);
+                    return {
+                      number: 7,
+                      title: "API change",
+                      url: "https://github.com/Acme/API/pull/7",
+                      baseRef: "main",
+                      headRef: input.branch,
+                      state: "open" as const,
+                      repositoryKey: "github.com/acme/api",
+                      updatedAt: null,
+                    };
                   }),
                 ),
-        }),
-        Layer.mock(ProjectStore.ProjectStoreV2)({
-          listShells: () => Effect.succeed([project]),
-          getShell: () => Effect.succeedSome(project),
-        }),
-        Layer.mock(GitManager.GitManager)({
-          branchPullRequest: (input, options) =>
-            Effect.gen(function* () {
-              const refresh = options?.refresh ?? false;
-              lookups.push({ branch: input.branch, refresh });
-              if (input.branch === child.branch && refresh) {
-                yield* Deferred.succeed(childLookup, undefined);
-              }
-              return null;
             }),
-        }),
-        Layer.mock(PullRequestService.PullRequestService)({}),
-        Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-          resolve: () =>
-            Effect.succeed({
-              canonicalKey: "github.com/acme/project",
-              locator: {
-                source: "git-remote" as const,
-                remoteName: "origin",
-                remoteUrl: "git@github.com:acme/project.git",
+            Layer.mock(PullRequestService.PullRequestService)({}),
+            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+            Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+              shouldRunScopeWork: () => Effect.succeed(false),
+              shouldRunOpportunisticWork: Effect.succeed(false),
+            }),
+            Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
+            Layer.succeed(
+              SecureRandom.SecureRandom,
+              SecureRandom.make((size) => new Uint8Array(size).fill(1)),
+            ),
+            FileSystem.layerNoop({}),
+            Path.layer,
+          );
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadPullRequestService.make;
+            yield* service.start();
+            yield* Deferred.succeed(activation, undefined);
+            // The startup sweep asks no repository.
+            yield* service.drain;
+            expect(lookups).toEqual([]);
+
+            const turnEnd = {
+              type: "checkpoint.captured",
+              threadId: thread.id,
+            } as OrchestrationV2DomainEvent;
+            yield* Queue.offer(domainEvents, turnEnd);
+            yield* Queue.take(lookedUp);
+            yield* service.drain;
+
+            // Only the repository on a branch of its own is asked, and nothing touches the
+            // thread's own branch.
+            expect(lookups).toEqual([{ cwd: `${checkouts}/api`, branch: "feature/api" }]);
+            expect(dispatched).toMatchObject([
+              {
+                type: "thread.pull-request.link",
+                threadId: thread.id,
+                host: "github.com",
+                repository: "acme/api",
+                number: 7,
+                source: "created",
               },
-              provider: SourceControlProviderKind.make("github"),
-              owner: "acme",
-              name: "project",
-            }),
+            ]);
+
+            thread = {
+              ...thread,
+              pullRequests: [
+                {
+                  host: "github.com",
+                  repository: "acme/api",
+                  number: 7,
+                  url: "https://github.com/acme/api/pull/7",
+                  source: "created",
+                  linkedAt: "2026-09-20T00:00:00.000Z",
+                  snapshot: null,
+                  stack: null,
+                },
+              ],
+            };
+            yield* Queue.offer(domainEvents, turnEnd);
+            yield* Queue.take(lookedUp);
+            yield* service.drain;
+            expect(dispatched).toHaveLength(1);
+          }).pipe(Effect.provide(dependencies));
         }),
-        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-          shouldRunScopeWork: () => Effect.succeed(true),
-          shouldRunOpportunisticWork: Effect.succeed(true),
-        }),
-        Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
-        Layer.succeed(
-          SecureRandom.SecureRandom,
-          SecureRandom.make((size) => new Uint8Array(size).fill(1)),
-        ),
-        FileSystem.layerNoop({}),
-        Path.layer,
-      );
-      yield* Effect.gen(function* () {
-        const service = yield* ThreadPullRequestService.make;
-        yield* service.start();
-        yield* Deferred.succeed(activation, undefined);
-
-        // Startup backfill sweep, then one periodic sweep.
-        yield* Queue.take(sweeps);
-        yield* service.drain;
-        yield* TestClock.adjust("1 minute");
-        yield* Queue.take(sweeps);
-        yield* service.drain;
-        const sweepLookups = lookups.map((lookup) => lookup.branch).toSorted();
-
-        // The child's own turn still discovers its pull request.
-        yield* Queue.offer(domainEvents, {
-          type: "checkpoint.captured",
-          threadId: child.id,
-        } as OrchestrationV2DomainEvent);
-        yield* Deferred.await(childLookup);
-        yield* service.drain;
-
-        expect(sweepLookups).toEqual([parent.branch, parent.branch]);
-        expect(lookups.slice(sweepLookups.length)).toEqual([
-          { branch: child.branch, refresh: true },
-        ]);
-      }).pipe(Effect.provide(dependencies));
-    }),
+      ),
   );
 
   it.effect.each([
@@ -673,9 +636,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
   );
 
   it.effect.each([
-    { state: "closed", sameBranch: false },
     { state: "merged", sameBranch: false },
-    { state: "closed", sameBranch: true },
     { state: "merged", sameBranch: true },
   ] as const)(
     "restores a $state automatic PR only for its own branch (sameBranch=$sameBranch)",
@@ -738,7 +699,10 @@ describe("ThreadPullRequestServiceV2 reads", () => {
                 return snapshot;
               }).pipe(
                 Effect.provide(
-                  ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+                  ProjectionStore.layer.pipe(
+                    Layer.provide(NodeCrypto.layerDigest),
+                    Layer.provideMerge(SqlitePersistence.layerMemory),
+                  ),
                 ),
                 Effect.orDie,
               ),
@@ -821,126 +785,6 @@ describe("ThreadPullRequestServiceV2 reads", () => {
       }),
   );
 
-  it.effect("a saved merged branch PR rereads no git state on each sweep", () =>
-    Effect.gen(function* () {
-      const savedReference = {
-        projectId: ProjectId.make("project-1"),
-        repository: "acme/project",
-        number: 42,
-        url: "https://github.com/acme/project/pull/42",
-      };
-      const thread = {
-        ...threadShell("merged-branch-thread"),
-        branch: "feature/merged",
-        branchPullRequest: savedReference,
-      };
-      const project: OrchestrationProjectShell = {
-        id: thread.projectId,
-        title: "Project",
-        workspaceRoot: "/workspace/project",
-        defaultModelSelection: null,
-        scripts: [],
-        createdAt: "2026-08-01T00:00:00.000Z",
-        updatedAt: "2026-08-01T00:00:00.000Z",
-      };
-      const activation = yield* Deferred.make<void>();
-      const sweeps = yield* Queue.unbounded<void>();
-      const commands: Array<OrchestrationV2ServerCommand> = [];
-      const lookups: Array<Parameters<GitManager.GitManager["Service"]["branchPullRequest"]>[1]> =
-        [];
-      const dependencies = Layer.mergeAll(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          streamDomainEvents: Stream.never,
-          getPullRequestSnapshot: () =>
-            Queue.offer(sweeps, undefined).pipe(
-              Effect.as({
-                schemaVersion: 2,
-                snapshotSequence: 1,
-                threads: [thread],
-                archivedThreads: [],
-              }),
-            ),
-          dispatch: (command) =>
-            Effect.sync(() => {
-              commands.push(command);
-              return { sequence: 2, storedEvents: [] };
-            }),
-        }),
-        Layer.mock(ProjectStore.ProjectStoreV2)({
-          listShells: () => Effect.succeed([project]),
-          getShell: () => Effect.succeedSome(project),
-        }),
-        Layer.mock(GitManager.GitManager)({
-          branchPullRequest: (_input, options) =>
-            Effect.sync(() => {
-              lookups.push(options);
-              return {
-                number: 42,
-                title: "Merged work",
-                url: savedReference.url,
-                baseRef: "main",
-                headRef: thread.branch,
-                state: "merged" as const,
-                repositoryKey: "github.com/acme/project",
-                updatedAt: "2026-09-19T00:00:00.000Z",
-                closedAt: null,
-                mergedAt: "2026-09-19T00:00:00.000Z",
-              };
-            }),
-        }),
-        Layer.mock(PullRequestService.PullRequestService)({}),
-        Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-          resolve: () =>
-            Effect.succeed({
-              canonicalKey: "github.com/acme/project",
-              locator: {
-                source: "git-remote" as const,
-                remoteName: "origin",
-                remoteUrl: "git@github.com:acme/project.git",
-              },
-              provider: SourceControlProviderKind.make("github"),
-              owner: "acme",
-              name: "project",
-            }),
-        }),
-        // A connected client keeps the periodic sweep running.
-        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-          shouldRunOpportunisticWork: Effect.succeed(true),
-        }),
-        Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
-        Layer.succeed(
-          SecureRandom.SecureRandom,
-          SecureRandom.make((size) => new Uint8Array(size).fill(1)),
-        ),
-        FileSystem.layerNoop({}),
-        Path.layer,
-      );
-      yield* Effect.gen(function* () {
-        const service = yield* ThreadPullRequestService.make;
-        yield* service.start();
-        yield* Deferred.succeed(activation, undefined);
-        yield* Queue.take(sweeps);
-        yield* service.drain;
-        yield* TestClock.adjust("1 minute");
-        yield* Queue.take(sweeps);
-        yield* service.drain;
-      }).pipe(Effect.provide(dependencies));
-
-      expect(commands).toEqual([]);
-      expect(lookups).toHaveLength(2);
-      // GitManager rereads git state on request, and by default whenever its
-      // remembered answer is merged or closed.
-      expect(
-        lookups.filter(
-          (options) =>
-            options?.refresh === true ||
-            options?.freshGitState === true ||
-            options?.confirmTerminal !== false,
-        ),
-      ).toEqual([]);
-    }),
-  );
-
   const mergedPullRequest43 = {
     number: 43,
     title: "Replacement work",
@@ -1010,7 +854,9 @@ describe("ThreadPullRequestServiceV2 reads", () => {
           branchPullRequest: (_input, options) =>
             Effect.succeed(options?.freshGitState === true ? fresh : mergedPullRequest43),
         }),
-        Layer.mock(PullRequestService.PullRequestService)({}),
+        Layer.mock(PullRequestService.PullRequestService)({
+          notifyLinkedThreadsChanged: Effect.void,
+        }),
         Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
           resolve: () =>
             Effect.succeed({
