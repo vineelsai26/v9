@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - one sha256 inside a synchronous Output.map.
+// oxlint-disable effecttsgo/node-builtin-import -- one sha256 inside a synchronous Output.map.
 import * as NodeCrypto from "node:crypto";
 
 import * as Alchemy from "alchemy";
@@ -40,7 +40,8 @@ const makeRelayObservability = Effect.gen(function* () {
     name: relayResourceNameForStage("t3-code-relay-traces", stage),
     kind: "otel:traces:v1",
     description: "T3 Code relay Worker HTTP request spans.",
-    retentionDays: 30,
+    // Spans carry user ids; this keeps them inside the 30 days we promise for deleting account data.
+    retentionDays: 28,
     useRetentionPeriod: true,
   });
 
@@ -93,6 +94,19 @@ const makeRelayObservability = Effect.gen(function* () {
     ),
   });
 
+  // Read by the database health cron for Hyperdrive pool sizes.
+  const { accountId } = yield* yield* Cloudflare.CloudflareEnvironment;
+  const analyticsToken = yield* Cloudflare.ApiToken.AccountApiToken("RelayAnalyticsToken", {
+    name: relayResourceNameForStage("t3-code-relay-analytics-read", stage),
+    policies: [
+      {
+        effect: "allow",
+        permissionGroups: ["Account Analytics Read"],
+        resources: { [`com.cloudflare.api.account.${accountId}`]: "*" },
+      },
+    ],
+  });
+
   const mobileSourceMaps = yield* Cloudflare.R2.Bucket("MobileSourceMapsBucket", {
     name: mobileSourceMapsBucketName(stage),
     // R2 refuses to delete a non-empty bucket, which would half tear down every non-prod stage.
@@ -118,6 +132,7 @@ const makeRelayObservability = Effect.gen(function* () {
     mobileMetrics,
     mobileTelemetryIngestToken,
     mobileSourceMaps,
+    analyticsToken,
   } as const;
 });
 

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - one sha256 that keys the migration action to the database URL without persisting it.
+// oxlint-disable effecttsgo/node-builtin-import -- one sha256 that keys the migration action to the database URL without persisting it.
 import * as NodeCrypto from "node:crypto";
 
 import * as PgClient from "@effect/sql-pg/PgClient";
